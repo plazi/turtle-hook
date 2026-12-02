@@ -1,7 +1,7 @@
 /**
  * Applies Catalogue of Life releases as triple patches.
  *
- * The producer, `plazi/catologueoflife-to-rdf`, publishes every release with a
+ * The producer, `plazi/catalogueoflife-to-rdf`, publishes every release with a
  * full snapshot and, from the second release on, a patch against the previous
  * one: the N-Triples removed and the N-Triples added, plus a manifest naming
  * the release it applies `from` and the one it leads `to`. The snapshot has no

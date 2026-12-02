@@ -189,14 +189,14 @@ about to link to.
 
 The Catalogue of Life is loaded once and then kept current by patches, because a
 release is tens of millions of triples and replacing them wholesale is not an
-option on a shared endpoint. [plazi/catologueoflife-to-rdf] publishes every
+option on a shared endpoint. [plazi/catalogueoflife-to-rdf] publishes every
 release with a full snapshot and, from the second release on, a patch against
 the previous release: the N-Triples that went away, the N-Triples that came, and
 a manifest naming the release the patch applies `from` and leads `to`. The
 contract is documented in that repository's README; this side implements the
 consumer.
 
-[plazi/catologueoflife-to-rdf]: https://github.com/plazi/catologueoflife-to-rdf
+[plazi/catalogueoflife-to-rdf]: https://github.com/plazi/catalogueoflife-to-rdf
 
 With `COL_UPDATES=true` the server checks the releases on startup and every
 `COL_CHECK_INTERVAL` hours, and applies whatever patches lead on from the
