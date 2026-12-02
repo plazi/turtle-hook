@@ -22,14 +22,14 @@ import { type SparqlConfig } from "../src/sparql.ts";
  *
  *   COL_UPDATES        true | false (default): keep the Catalogue of Life data
  *                      at the latest release, by applying the patches that
- *                      plazi/catologueoflife-to-rdf publishes
+ *                      plazi/catalogueoflife-to-rdf publishes
  *   COL_GRAPH          the graph holding the Catalogue of Life data — required
  *                      in graph-per-file mode, not allowed in single-graph mode
  *                      where it is SPARQL_GRAPH
  *   COL_BATCH_SIZE     triples per update request (default 10000)
  *   COL_CHECK_INTERVAL hours between checks for a new release (default 6)
  *   COL_RELEASES       GitHub repository whose releases carry the patches
- *                      (default plazi/catologueoflife-to-rdf)
+ *                      (default plazi/catalogueoflife-to-rdf)
  *
  * The uri namespaces below are not deployment settings: they have to match what
  * gg2rdf writes, and changing them would orphan everything already uploaded.
@@ -140,7 +140,7 @@ export const colConfig = {
     : colGraph ?? "",
   batchSize: positiveInt("COL_BATCH_SIZE", 10_000),
   checkInterval: positiveInt("COL_CHECK_INTERVAL", 6),
-  releases: Deno.env.get("COL_RELEASES") ?? "plazi/catologueoflife-to-rdf",
+  releases: Deno.env.get("COL_RELEASES") ?? "plazi/catalogueoflife-to-rdf",
 };
 
 export const ghActConfig: Config = {
