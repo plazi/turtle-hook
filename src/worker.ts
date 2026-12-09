@@ -2,9 +2,11 @@ import { GHActWorker, type Job } from "./deps.ts";
 import { sparqlConfig } from "../config/config.ts";
 import { type Action, statementsFor } from "./sparql.ts";
 import { postUpdate } from "./endpoint.ts";
+import { turtleFileUri } from "./serve_turtle.ts";
 
+// temporary, see serve_turtle.ts (https://github.com/ad-freiburg/qlever/issues/2794)
 const fileUri = (fileName: string) =>
-  `<http://${Deno.env.get("HOSTNAME")}:4505/workdir/repository/${fileName}>`;
+  `<${turtleFileUri(`http://${Deno.env.get("HOSTNAME")}:4505`, fileName)}>`;
 
 const readFile = (fileName: string) =>
   Deno.readTextFileSync(`${_worker.gitRepository!.directory}/${fileName}`);
