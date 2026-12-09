@@ -24,11 +24,17 @@ export function turtleFileUri(origin: string, fileName: string) {
   return `${origin}${TURTLE_PATH}?file=${encodeURIComponent(fileName)}`;
 }
 
-/** Only plain relative paths to `.ttl` files, nothing that climbs out. */
+/**
+ * Any relative path to a `.ttl` file the worker may queue (spaces and
+ * non-ASCII names included), but nothing that climbs out: no absolute path,
+ * no `..` or empty segment, no backslash or NUL. Symlinks are caught by the
+ * handler's realPath check.
+ */
 export function isServableFile(fileName: string) {
-  return /^[\w\-\/.]+\.ttl$/.test(fileName) &&
+  return fileName.endsWith(".ttl") &&
     !fileName.startsWith("/") &&
-    !fileName.split("/").includes("..");
+    !/[\\\0]/.test(fileName) &&
+    !fileName.split("/").some((segment) => segment === ".." || segment === "");
 }
 
 export function turtleFileHandler(repositoryDir: string) {

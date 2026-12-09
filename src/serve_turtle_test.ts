@@ -19,6 +19,33 @@ Deno.test("isServableFile refuses anything outside the repository", () => {
   assertEquals(isServableFile("/etc/x.ttl"), false);
   assertEquals(isServableFile("data/03/ABC.nt"), false);
   assertEquals(isServableFile(""), false);
+  assertEquals(isServableFile(".ttl/../x.ttl"), false);
+  assertEquals(isServableFile("data//x.ttl"), false);
+  assertEquals(isServableFile("data\\..\\x.ttl"), false);
+  assertEquals(isServableFile("data/x\0.ttl"), false);
+});
+
+Deno.test("isServableFile takes every .ttl name the worker queues", () => {
+  assertEquals(isServableFile("data/a b.ttl"), true);
+  assertEquals(isServableFile("data/é.ttl"), true);
+  assertEquals(isServableFile("data/x..y.ttl"), true);
+});
+
+Deno.test("turtleFileHandler serves names with spaces and non-ASCII", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/data`);
+    for (const name of ["a b.ttl", "é.ttl"]) {
+      await Deno.writeTextFile(`${dir}/data/${name}`, `# ${name}\n`);
+      const res = await turtleFileHandler(dir)(
+        new Request(turtleFileUri("http://h", `data/${name}`)),
+      );
+      assertEquals(res.status, 200, name);
+      assertEquals(await res.text(), `# ${name}\n`);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test("turtleFileHandler serves plain text/turtle", async () => {
