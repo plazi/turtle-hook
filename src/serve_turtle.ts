@@ -38,7 +38,15 @@ export function turtleFileHandler(repositoryDir: string) {
       return new Response("Bad request", { status: 400 });
     }
     try {
-      const body = await Deno.readFile(`${repositoryDir}/${fileName}`);
+      // The lexical check above does not stop a committed symlink (to a file
+      // or a directory) from pointing outside the checkout, so resolve both
+      // and read only what really lies inside the repository.
+      const root = await Deno.realPath(repositoryDir);
+      const path = await Deno.realPath(`${root}/${fileName}`);
+      if (!path.startsWith(`${root}/`)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const body = await Deno.readFile(path);
       return new Response(body, { headers: { "Content-Type": "text/turtle" } });
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) {

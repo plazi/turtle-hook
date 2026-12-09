@@ -45,3 +45,30 @@ Deno.test("turtleFileHandler serves plain text/turtle", async () => {
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("turtleFileHandler refuses symlinks that leave the repository", async () => {
+  const outside = await Deno.makeTempDir();
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${outside}/secret.ttl`, "<s:s> <s:p> <s:o> .\n");
+    await Deno.mkdir(`${dir}/data`);
+    await Deno.writeTextFile(`${dir}/data/A.ttl`, "<a:s> <a:p> <a:o> .\n");
+    await Deno.symlink(`${outside}/secret.ttl`, `${dir}/data/file-link.ttl`);
+    await Deno.symlink(outside, `${dir}/data/dir-link`);
+    await Deno.symlink(`${dir}/data/A.ttl`, `${dir}/data/inside-link.ttl`);
+    const handler = turtleFileHandler(dir);
+    for (const file of ["data/file-link.ttl", "data/dir-link/secret.ttl"]) {
+      const res = await handler(new Request(turtleFileUri("http://h", file)));
+      assertEquals(res.status, 403, file);
+      await res.body?.cancel();
+    }
+    const inside = await handler(
+      new Request(turtleFileUri("http://h", "data/inside-link.ttl")),
+    );
+    assertEquals(inside.status, 200);
+    assertEquals(await inside.text(), "<a:s> <a:p> <a:o> .\n");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(outside, { recursive: true });
+  }
+});
