@@ -508,8 +508,8 @@ function localTarget(store: Store) {
   return { target, sent };
 }
 
-function sharedReferences(store: Store, fileName: string) {
-  return (store.query(sharedReferencesQuery(config, fileName)) as Map<
+function sharedReferences(store: Store, ...fileNames: string[]) {
+  return (store.query(sharedReferencesQuery(config, fileNames)) as Map<
     string,
     { value: string }
   >[]).map((b) => b.get("shared")!.value).sort();
@@ -570,9 +570,9 @@ Deno.test("a changed concept IRI leaves nothing behind after the job's sweep", a
   assert(has(store, OLD_CONCEPT), "the update alone leaves the old concept");
 
   const { target } = localTarget(store);
-  const removed = await sweepCandidates(config, candidates, target);
+  const { removed, failed } = await sweepCandidates(config, candidates, target);
 
-  assertEquals(removed, 1);
+  assertEquals([removed, failed], [1, []]);
   assert(!has(store, OLD_CONCEPT), "the old concept is collected");
   assert(has(store, NEW_CONCEPT));
   // its taxon name is still used by the new concept
@@ -590,7 +590,7 @@ Deno.test("a removed treatment takes its orphans along, layer by layer, and no f
 
   const candidates = new Set<string>();
   apply(store, candidates, `data/${B}.ttl`, "removed");
-  const removed = await sweepCandidates(
+  const { removed } = await sweepCandidates(
     config,
     candidates,
     localTarget(store).target,
@@ -647,8 +647,100 @@ Deno.test("the scoped sweep leaves orphans the job did not touch", async () => {
   const candidates = new Set<string>();
   apply(store, candidates, `data/${B}.ttl`, "modified", treatmentB);
   const { target, sent } = localTarget(store);
-  assertEquals(await sweepCandidates(config, candidates, target), 0);
+  assertEquals((await sweepCandidates(config, candidates, target)).removed, 0);
 
   assert(has(store, OLD_CONCEPT), "the full sweep is for those");
   assertEquals(sent.updates, 0, "nothing to delete, nothing sent");
+});
+
+Deno.test("sharedReferencesQuery takes many files in one request", () => {
+  const store = newStore();
+  insert(store, `data/${A}.ttl`, treatmentA);
+  insert(store, `data/${B}.ttl`, treatmentB);
+  assertEquals(sharedReferences(store, `data/${A}.ttl`, `data/${B}.ttl`), [
+    "https://taxon-concept.plazi.org/id/Animalia/Saigona_baiseensis_Zheng_2021",
+    "https://taxon-concept.plazi.org/id/Animalia/Saigona_testensis_Zheng_2021",
+  ]);
+  // a reference through an owned material citation counts too, and one
+  // through another treatment's citation does not
+  store.update(`INSERT DATA { GRAPH <${TARGET}> {
+    <https://tb.plazi.org/GgServer/dwcaRecords/${B}.mc.1>
+      <http://example.org/identifiedAs> <${OLD_CONCEPT}> .
+    <https://treatment.plazi.org/id/${A}>
+      <http://example.org/cites> <https://tb.plazi.org/GgServer/dwcaRecords/${B}.mc.1> .
+  } }`);
+  assert(sharedReferences(store, `data/${B}.ttl`).includes(OLD_CONCEPT));
+  assert(!sharedReferences(store, `data/${A}.ttl`).includes(OLD_CONCEPT));
+});
+
+Deno.test("orphans without an outgoing link are collected too, up to the kingdom", async () => {
+  // no foreign data here, so nothing keeps the upper names alive
+  const store = new Store();
+  insert(store, `data/${A}.ttl`, treatmentA);
+  store.update(`INSERT DATA { GRAPH <${TARGET}> {
+    <${OLD_CONCEPT}> a <http://filteredpush.org/ontologies/oa/dwcFP#TaxonConcept> .
+    <https://treatment.plazi.org/id/${A}>
+      <http://plazi.org/vocab/treatment#deprecates> <${OLD_CONCEPT}> .
+  } }`);
+
+  const candidates = new Set<string>();
+  apply(store, candidates, `data/${A}.ttl`, "removed");
+  const { removed, failed } = await sweepCandidates(
+    config,
+    candidates,
+    localTarget(store).target,
+  );
+
+  // a concept without a taxon name, and the kingdom, which has no parent
+  assert(!has(store, OLD_CONCEPT), "concept without a taxon name");
+  assert(!has(store, "https://taxon-name.plazi.org/id/Animalia"), "kingdom");
+  assertEquals(failed, []);
+  // what is left are the five figures and the publication, under doi.org
+  assertEquals(subjects(store).length, 6);
+  assertEquals(removed, 9);
+});
+
+Deno.test("a failing batch is retried, then skipped, and the others go on", async () => {
+  const store = newStore();
+  insert(store, `data/${A}.ttl`, treatmentA);
+  insert(store, `data/${B}.ttl`, treatmentB);
+  const candidates = new Set<string>();
+  apply(store, candidates, `data/${A}.ttl`, "removed");
+  apply(store, candidates, `data/${B}.ttl`, "removed");
+
+  const { target } = localTarget(store);
+  const bad =
+    "https://taxon-concept.plazi.org/id/Animalia/Saigona_baiseensis_Zheng_2021";
+  let flaky = 1;
+  const failing: SweepTarget = {
+    select: (query) => {
+      // one transient failure, then the batch holding `bad` fails for good
+      if (flaky-- > 0) return Promise.reject(new Error("hiccup"));
+      if (query.includes(`<${bad}>`)) {
+        return Promise.reject(new Error("broken"));
+      }
+      return target.select(query);
+    },
+    update: target.update,
+  };
+  const messages: string[] = [];
+  const { failed } = await sweepCandidates(config, candidates, failing, {
+    batchSize: 1,
+    retryDelay: 0,
+    log: (m) => messages.push(m),
+  });
+
+  assertEquals(failed, [bad]);
+  assert(has(store, bad), "the failing batch's candidate stays");
+  assert(
+    !has(
+      store,
+      "https://taxon-concept.plazi.org/id/Animalia/Saigona_testensis_Zheng_2021",
+    ),
+    "the batch that only hiccuped was retried and swept",
+  );
+  assert(
+    !has(store, "https://taxon-name.plazi.org/id/Animalia/Saigona_testensis"),
+  );
+  assertEquals(messages.filter((m) => m.includes("skipping")).length, 1);
 });

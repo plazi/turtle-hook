@@ -372,35 +372,43 @@ ${orphanPattern(namespaces)}
 }
 
 /**
- * The shared resources a stored treatment refers to, i.e. the candidates that
- * may lose their last referrer when this file's owned triples are replaced.
+ * The shared resources the stored versions of `fileNames` refer to, i.e. the
+ * candidates that may lose their last referrer when these files' owned triples
+ * are replaced or removed.
  *
  * Run before {@link deleteOwnedStatement}, against the stored state: once the
  * new version is in, the old links are gone and nothing remembers them. Covers
- * the treatment and the subjects it owns, reached the same way the delete
- * reaches them.
+ * each treatment and the subjects it owns, reached the same way the delete
+ * reaches them. Takes many files at once so that a large job does not cost an
+ * extra request per file.
  */
 export function sharedReferencesQuery(
   config: SingleGraphConfig,
-  fileName: string,
+  fileNames: string[],
   namespaces = SWEEPABLE_NAMESPACES,
 ) {
-  const { treatment, prefixes } = ownedUriPrefixes(
-    config,
-    treatmentId(fileName),
-  );
-  const ownedFilter = prefixes
-    .map((p) => `STRSTARTS(STR(?owned), ${asLiteral(p)})`)
-    .join("\n          || ");
+  const rows = fileNames.map((f) => {
+    const id = treatmentId(f);
+    return `(<${config.treatmentUriPrefix}/${id}> ${asLiteral(id)})`;
+  }).join(" ");
+  // the same namespaces as ownedUriPrefixes, built from the bound id
+  const mcPrefix = asLiteral(`${config.materialCitationUriPrefix}/`);
+  // bound inside each branch rather than once around the union, so that no
+  // branch is ever evaluated with ?treatment unbound (see scopedOrphansQuery)
+  const values = `VALUES (?treatment ?id) { ${rows} }`;
   return `SELECT DISTINCT ?shared WHERE {
   GRAPH <${config.targetGraph}> {
     {
-      <${treatment}> ?p ?shared
+      ${values}
+      ?treatment ?p ?shared
     } UNION {
-      <${treatment}> ?link ?owned .
+      ${values}
+      ?treatment ?link ?owned .
       FILTER(
         isIRI(?owned)
-        && ( ${ownedFilter} )
+        && ( STRSTARTS(STR(?owned), CONCAT(STR(?treatment), "/"))
+          || STRSTARTS(STR(?owned), CONCAT(STR(?treatment), "#"))
+          || STRSTARTS(STR(?owned), CONCAT(${mcPrefix}, ?id, ".mc.")) )
       )
       ?owned ?p ?shared
     }
@@ -413,7 +421,7 @@ export function sharedReferencesQuery(
 }
 
 function candidateValues(candidates: string[]) {
-  return `  VALUES ?r { ${candidates.map((c) => `<${c}>`).join(" ")} }`;
+  return `VALUES ?r { ${candidates.map((c) => `<${c}>`).join(" ")} }`;
 }
 
 const NO_REFERRER =
@@ -425,8 +433,15 @@ const NO_REFERRER =
  *
  * The second column is the next layer: once an orphaned concept is deleted, the
  * taxon name it pointed at may be orphaned in turn, and so on up the parent
- * chain. Unlike {@link orphanCountQuery}, this never scans the graph; it is
- * bound to the candidates by `VALUES`.
+ * chain. Unlike {@link orphanCountQuery}, this never scans the graph.
+ *
+ * Where the `VALUES` sits matters. SPARQL evaluates groups bottom-up, so a
+ * `VALUES` outside the `GRAPH` group would only be joined after that group had
+ * been evaluated with `?r` unbound: a graph-wide scan, which moreover drops
+ * every orphan without an outgoing link (a kingdom name, a concept without a
+ * taxon name), since only the `OPTIONAL` would then bind `?r`. So the
+ * candidates are bound first, in the same group as the filters, and the next
+ * layer is an `OPTIONAL` on that result.
  */
 export function scopedOrphansQuery(
   config: SingleGraphConfig,
@@ -434,11 +449,13 @@ export function scopedOrphansQuery(
   namespaces = SWEEPABLE_NAMESPACES,
 ) {
   return `SELECT DISTINCT ?r ?next WHERE {
-${candidateValues(candidates)}
   GRAPH <${config.targetGraph}> {
+    ${candidateValues(candidates)}
     FILTER EXISTS { ?r ?anyP ?anyO }
     ${NO_REFERRER}
-    OPTIONAL {
+  }
+  OPTIONAL {
+    GRAPH <${config.targetGraph}> {
       ?r ?q ?next .
       FILTER(
         isIRI(?next) && ?next != ?r
@@ -452,7 +469,8 @@ ${candidateValues(candidates)}
 /**
  * Deletes those of `orphans` that still have no referrer. The test is repeated
  * here rather than trusted from {@link scopedOrphansQuery}, so that a referrer
- * added in between keeps its resource.
+ * added in between keeps its resource. `VALUES` comes first in the group, for
+ * the reason given there.
  */
 export function scopedSweepStatement(
   config: SingleGraphConfig,
@@ -461,8 +479,8 @@ export function scopedSweepStatement(
   return `DELETE {
   GRAPH <${config.targetGraph}> { ?r ?p ?o }
 } WHERE {
-${candidateValues(orphans)}
   GRAPH <${config.targetGraph}> {
+    ${candidateValues(orphans)}
     ?r ?p ?o .
     ${NO_REFERRER}
   }
@@ -475,42 +493,95 @@ export interface SweepTarget {
   update: (statement: string) => Promise<void>;
 }
 
+export interface SweepOptions {
+  /** Candidates per request. */
+  batchSize?: number;
+  maxPasses?: number;
+  /** Tries per batch before it is given up. */
+  attempts?: number;
+  /** Waits between tries, so that a hiccup on the endpoint can pass. */
+  retryDelay?: number;
+  namespaces?: string[];
+  log?: (message: string) => void;
+}
+
+export interface SweepResult {
+  /** How many resources were deleted. */
+  removed: number;
+  /**
+   * Candidates whose batch failed on every try, so they were not examined, and
+   * neither were the layers above them. The full sweep collects what they
+   * leave behind.
+   */
+  failed: string[];
+}
+
 /**
  * Collects the orphans among `candidates`, layer by layer, until a layer is
  * empty. Costs a query and an update per batch and layer, proportional to the
  * change rather than to the graph.
  *
- * @returns the number of resources removed
+ * A batch that fails is retried, and if it keeps failing, skipped: the other
+ * batches go on, so that one bad request does not cost the whole sweep.
  */
 export async function sweepCandidates(
   config: SingleGraphConfig,
   candidates: Iterable<string>,
   target: SweepTarget,
-  { batchSize = 500, maxPasses = 50, namespaces = SWEEPABLE_NAMESPACES } = {},
-) {
+  {
+    batchSize = 500,
+    maxPasses = 50,
+    attempts = 3,
+    retryDelay = 30_000,
+    namespaces = SWEEPABLE_NAMESPACES,
+    log = () => {},
+  }: SweepOptions = {},
+): Promise<SweepResult> {
   let layer = [...new Set(candidates)];
   const removed = new Set<string>();
+  const failed: string[] = [];
   for (let pass = 1; layer.length > 0; pass++) {
     if (pass > maxPasses) {
-      throw new Error(
-        `Scoped sweep did not converge after ${maxPasses} passes, ${layer.length} candidates left`,
+      log(
+        `scoped sweep did not converge after ${maxPasses} passes, ${layer.length} candidates left`,
       );
+      failed.push(...layer);
+      break;
     }
     const next = new Set<string>();
     for (let i = 0; i < layer.length; i += batchSize) {
       const batch = layer.slice(i, i + batchSize);
-      const rows = await target.select(
-        scopedOrphansQuery(config, batch, namespaces),
-      );
-      const orphans = [...new Set(rows.map((row) => row.r.value))];
-      if (orphans.length === 0) continue;
-      for (const row of rows) if (row.next) next.add(row.next.value);
-      await target.update(scopedSweepStatement(config, orphans));
-      for (const orphan of orphans) removed.add(orphan);
+      for (let attempt = 1;; attempt++) {
+        try {
+          const rows = await target.select(
+            scopedOrphansQuery(config, batch, namespaces),
+          );
+          const orphans = [...new Set(rows.map((row) => row.r.value))];
+          if (orphans.length > 0) {
+            await target.update(scopedSweepStatement(config, orphans));
+            for (const orphan of orphans) removed.add(orphan);
+            for (const row of rows) if (row.next) next.add(row.next.value);
+          }
+          break;
+        } catch (error) {
+          if (attempt < attempts) {
+            log(
+              `sweep batch of ${batch.length} failed, retrying: ${error}`,
+            );
+            await new Promise((resolve) => setTimeout(resolve, retryDelay));
+          } else {
+            log(
+              `sweep batch of ${batch.length} failed ${attempts} times, skipping it: ${error}`,
+            );
+            failed.push(...batch);
+            break;
+          }
+        }
+      }
     }
     layer = [...next].filter((r) => !removed.has(r));
   }
-  return removed.size;
+  return { removed: removed.size, failed };
 }
 
 /** A SPARQL string literal. */

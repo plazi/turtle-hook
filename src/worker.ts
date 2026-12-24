@@ -13,6 +13,9 @@ import { turtleFileUri } from "./serve_turtle.ts";
 const fileUri = (fileName: string) =>
   `<${turtleFileUri(`http://${Deno.env.get("HOSTNAME")}:4505`, fileName)}>`;
 
+/** Treatments per query when recording what the replaced versions refer to. */
+const CAPTURE_BATCH = 200;
+
 const readFile = (fileName: string) =>
   Deno.readTextFileSync(`${_worker.gitRepository!.directory}/${fileName}`);
 
@@ -71,17 +74,34 @@ const _worker = new GHActWorker(
     // versions referred to, collected after the job if nothing refers to them
     // any more (see sweepCandidates)
     const sweepCandidateSet = new Set<string>();
+    let captureFailures = 0;
+
+    if (sparqlConfig.mode === "single-graph") {
+      // Read before any update removes the old versions' links. Added files
+      // are skipped: they have no stored version, except when a commit range
+      // is replayed, and then the full sweep (src/sweep.ts) is the remedy.
+      const replaced = [...removed, ...modified];
+      for (let i = 0; i < replaced.length; i += CAPTURE_BATCH) {
+        const batch = replaced.slice(i, i + CAPTURE_BATCH);
+        try {
+          const rows = await postQuery(
+            sparqlQueryUri,
+            sharedReferencesQuery(sparqlConfig, batch),
+          );
+          for (const row of rows) sweepCandidateSet.add(row.shared.value);
+        } catch (error) {
+          // not a reason to hold back the data itself: these files are still
+          // updated, only what they orphan is left for the full sweep
+          captureFailures += batch.length;
+          log(
+            ` » could not record what ${batch.length} files refer to: ${error}`,
+          );
+        }
+      }
+    }
 
     for (const { fileName, action } of changes) {
       try {
-        if (sparqlConfig.mode === "single-graph") {
-          // must be read before the update removes the old version's links
-          const rows = await postQuery(
-            sparqlQueryUri,
-            sharedReferencesQuery(sparqlConfig, fileName),
-          );
-          for (const row of rows) sweepCandidateSet.add(row.shared.value);
-        }
         // built per file rather than up front so that a file we cannot even
         // turn into an update is reported like any other failing file
         const statements = statementsFor(sparqlConfig, fileName, action, {
@@ -101,25 +121,29 @@ const _worker = new GHActWorker(
       }
     }
 
-    let sweepFailure = "";
+    // the data itself is in by now; leftovers are inert and src/sweep.ts can
+    // still collect them, so an incomplete sweep is reported, not thrown
+    let sweepFailure = captureFailures > 0
+      ? `sweep incomplete: could not record the references of ${captureFailures} files`
+      : "";
     if (sparqlConfig.mode === "single-graph" && sweepCandidateSet.size > 0) {
       log(`- sweeping ${sweepCandidateSet.size} candidates`);
-      try {
-        const removedCount = await sweepCandidates(
-          sparqlConfig,
-          sweepCandidateSet,
-          {
-            select: (query) => postQuery(sparqlQueryUri, query),
-            update: (statement) =>
-              postUpdate(sparqlConfig.uploadUri, statement),
-          },
-        );
-        log(`» swept ${removedCount} orphaned resources`);
-      } catch (error) {
-        // the data itself is in; leftovers are inert and src/sweep.ts can
-        // still collect them, so this does not fail the job
-        sweepFailure = `sweep failed: ${error}`;
-        log(` » ${sweepFailure}`);
+      const { removed: removedCount, failed } = await sweepCandidates(
+        sparqlConfig,
+        sweepCandidateSet,
+        {
+          select: (query) => postQuery(sparqlQueryUri, query),
+          update: (statement) => postUpdate(sparqlConfig.uploadUri, statement),
+        },
+        { log },
+      );
+      log(`» swept ${removedCount} orphaned resources`);
+      if (failed.length > 0) {
+        log(`» not examined, left for src/sweep.ts:\n ${failed.join("\n ")}`);
+        sweepFailure = [
+          sweepFailure,
+          `sweep incomplete: ${failed.length} candidates not examined`,
+        ].filter(Boolean).join("; ");
       }
     }
 
@@ -132,8 +156,8 @@ const _worker = new GHActWorker(
       return `Some failed: ${failingFiles.length} of ${changes.length} failed` +
         (sweepFailure ? `; ${sweepFailure}` : "");
     } else if (sweepFailure) {
-      log(`All files succeeded, but the ${sweepFailure}`);
-      return `All files succeeded, but the ${sweepFailure}`;
+      log(`All files succeeded, but: ${sweepFailure}`);
+      return `All files succeeded, but: ${sweepFailure}`;
     } else {
       log("All succeeded");
       return "";
