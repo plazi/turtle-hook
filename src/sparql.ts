@@ -319,12 +319,15 @@ export const SWEEPABLE_NAMESPACES = [
   "https://taxon-concept.plazi.org/id/",
 ];
 
-function orphanPattern(namespaces: string[]) {
-  const inNamespace = namespaces
-    .map((ns) => `STRSTARTS(STR(?r), ${asLiteral(ns)})`)
+function inNamespaces(variable: string, namespaces: string[]) {
+  return namespaces
+    .map((ns) => `STRSTARTS(STR(${variable}), ${asLiteral(ns)})`)
     .join("\n      || ");
+}
+
+function orphanPattern(namespaces: string[]) {
   return `    ?r ?p ?o .
-    FILTER( ${inNamespace} )
+    FILTER( ${inNamespaces("?r", namespaces)} )
     # nothing else in the graph — including data from other sources — refers to
     # it any more. Self-references (a taxon name is its own parent's parent
     # etc.) do not count as a referrer.
@@ -366,6 +369,148 @@ export function orphanCountQuery(
 ${orphanPattern(namespaces)}
   }
 }`;
+}
+
+/**
+ * The shared resources a stored treatment refers to, i.e. the candidates that
+ * may lose their last referrer when this file's owned triples are replaced.
+ *
+ * Run before {@link deleteOwnedStatement}, against the stored state: once the
+ * new version is in, the old links are gone and nothing remembers them. Covers
+ * the treatment and the subjects it owns, reached the same way the delete
+ * reaches them.
+ */
+export function sharedReferencesQuery(
+  config: SingleGraphConfig,
+  fileName: string,
+  namespaces = SWEEPABLE_NAMESPACES,
+) {
+  const { treatment, prefixes } = ownedUriPrefixes(
+    config,
+    treatmentId(fileName),
+  );
+  const ownedFilter = prefixes
+    .map((p) => `STRSTARTS(STR(?owned), ${asLiteral(p)})`)
+    .join("\n          || ");
+  return `SELECT DISTINCT ?shared WHERE {
+  GRAPH <${config.targetGraph}> {
+    {
+      <${treatment}> ?p ?shared
+    } UNION {
+      <${treatment}> ?link ?owned .
+      FILTER(
+        isIRI(?owned)
+        && ( ${ownedFilter} )
+      )
+      ?owned ?p ?shared
+    }
+    FILTER(
+      isIRI(?shared)
+      && ( ${inNamespaces("?shared", namespaces)} )
+    )
+  }
+}`;
+}
+
+function candidateValues(candidates: string[]) {
+  return `  VALUES ?r { ${candidates.map((c) => `<${c}>`).join(" ")} }`;
+}
+
+const NO_REFERRER =
+  `FILTER NOT EXISTS { ?referrer ?referrerP ?r . FILTER(?referrer != ?r) }`;
+
+/**
+ * Which of `candidates` are orphans, and the shared resources each of them
+ * refers to.
+ *
+ * The second column is the next layer: once an orphaned concept is deleted, the
+ * taxon name it pointed at may be orphaned in turn, and so on up the parent
+ * chain. Unlike {@link orphanCountQuery}, this never scans the graph; it is
+ * bound to the candidates by `VALUES`.
+ */
+export function scopedOrphansQuery(
+  config: SingleGraphConfig,
+  candidates: string[],
+  namespaces = SWEEPABLE_NAMESPACES,
+) {
+  return `SELECT DISTINCT ?r ?next WHERE {
+${candidateValues(candidates)}
+  GRAPH <${config.targetGraph}> {
+    FILTER EXISTS { ?r ?anyP ?anyO }
+    ${NO_REFERRER}
+    OPTIONAL {
+      ?r ?q ?next .
+      FILTER(
+        isIRI(?next) && ?next != ?r
+        && ( ${inNamespaces("?next", namespaces)} )
+      )
+    }
+  }
+}`;
+}
+
+/**
+ * Deletes those of `orphans` that still have no referrer. The test is repeated
+ * here rather than trusted from {@link scopedOrphansQuery}, so that a referrer
+ * added in between keeps its resource.
+ */
+export function scopedSweepStatement(
+  config: SingleGraphConfig,
+  orphans: string[],
+) {
+  return `DELETE {
+  GRAPH <${config.targetGraph}> { ?r ?p ?o }
+} WHERE {
+${candidateValues(orphans)}
+  GRAPH <${config.targetGraph}> {
+    ?r ?p ?o .
+    ${NO_REFERRER}
+  }
+}`;
+}
+
+/** Talks to the endpoint; injected so that tests can run against a local store. */
+export interface SweepTarget {
+  select: (query: string) => Promise<Record<string, { value: string }>[]>;
+  update: (statement: string) => Promise<void>;
+}
+
+/**
+ * Collects the orphans among `candidates`, layer by layer, until a layer is
+ * empty. Costs a query and an update per batch and layer, proportional to the
+ * change rather than to the graph.
+ *
+ * @returns the number of resources removed
+ */
+export async function sweepCandidates(
+  config: SingleGraphConfig,
+  candidates: Iterable<string>,
+  target: SweepTarget,
+  { batchSize = 500, maxPasses = 50, namespaces = SWEEPABLE_NAMESPACES } = {},
+) {
+  let layer = [...new Set(candidates)];
+  const removed = new Set<string>();
+  for (let pass = 1; layer.length > 0; pass++) {
+    if (pass > maxPasses) {
+      throw new Error(
+        `Scoped sweep did not converge after ${maxPasses} passes, ${layer.length} candidates left`,
+      );
+    }
+    const next = new Set<string>();
+    for (let i = 0; i < layer.length; i += batchSize) {
+      const batch = layer.slice(i, i + batchSize);
+      const rows = await target.select(
+        scopedOrphansQuery(config, batch, namespaces),
+      );
+      const orphans = [...new Set(rows.map((row) => row.r.value))];
+      if (orphans.length === 0) continue;
+      for (const row of rows) if (row.next) next.add(row.next.value);
+      await target.update(scopedSweepStatement(config, orphans));
+      for (const orphan of orphans) removed.add(orphan);
+    }
+    layer = [...next].filter((r) => !removed.has(r));
+  }
+  return removed.size;
 }
 
 /** A SPARQL string literal. */

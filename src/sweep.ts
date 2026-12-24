@@ -5,7 +5,10 @@
  * removes the subjects that treatment owns, so taxon names and taxon concepts
  * survive their last referrer. This collects them.
  *
- * Not wired into the webhook on purpose. Each pass scans the target graph, and
+ * The webhook collects what its own jobs orphan (`sweepCandidates` in
+ * sparql.ts, bound to the names and concepts the replaced versions referred
+ * to). This full sweep is for everything else: leftovers from before that, or
+ * from a job whose scoped sweep failed. Each pass scans the target graph, and
  * on a shared endpoint that is a query you want to place deliberately rather
  * than have fire on every push. Leftovers are inert until then.
  *

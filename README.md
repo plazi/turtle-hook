@@ -140,8 +140,21 @@ it.
 
 ## Sweeping leftovers
 
-Only needed in `single-graph` mode. Taxon names and taxon concepts that lost
-their last referrer stay in the graph until they are collected:
+Only relevant in `single-graph` mode, where a treatment's own delete cannot
+remove taxon names and taxon concepts: it cannot tell whether it was their last
+referrer.
+
+**Every job sweeps what it orphaned.** Before replacing or removing a file, the
+worker records which taxon names and concepts the stored version refers to.
+After the job it deletes those that no longer have a referrer, then the names
+*they* referred to, and so on up the parent chain until a layer is empty. The
+queries are bound to these candidates with `VALUES` (in batches of 500), so the
+cost follows the size of the change, not of the graph. A failing sweep does not
+fail the job; it is reported in the job's result, and the full sweep below
+collects what it left.
+
+**The full sweep** collects everything else that has lost its last referrer,
+e.g. leftovers from before the scoped sweep existed (plazi/turtle-hook#14):
 
 ```sh
 docker exec turtle-hook deno run --allow-net --allow-env src/sweep.ts
@@ -179,8 +192,8 @@ Three things about it are deliberate:
   taxon name that an external checklist points at is kept, and that protection
   propagates up the parent chain.
 
-Each pass scans the target graph, so run it rarely and off-peak rather than on
-every push — leftovers are inert until then. Run it against a quiet endpoint: a
+Each pass of the full sweep scans the target graph, so run it rarely and
+off-peak — leftovers are inert until then. Run it against a quiet endpoint: a
 treatment being inserted concurrently is not yet a referrer of the taxon names
 it mentions, so a sweep running at the same time can delete names that insert is
 about to link to.
@@ -317,7 +330,7 @@ against Plazi IRIs the date.
 ## Development
 
 ```sh
-deno test --allow-read --allow-net --allow-env src/
+deno test --allow-read --allow-write --allow-net --allow-env src/
 ```
 
 The tests run the generated updates against an in-process SPARQL engine, using
