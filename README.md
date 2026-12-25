@@ -140,8 +140,33 @@ it.
 
 ## Sweeping leftovers
 
-Only needed in `single-graph` mode. Taxon names and taxon concepts that lost
-their last referrer stay in the graph until they are collected:
+Only relevant in `single-graph` mode, where a treatment's own delete cannot
+remove taxon names and taxon concepts: it cannot tell whether it was their last
+referrer.
+
+**Every job sweeps what it orphaned.** Before a job's updates, the worker
+records which taxon names and concepts the stored versions of its modified and
+removed files refer to (200 files per query; added files have no stored
+version). After the job it deletes those that no longer have a referrer, then
+the names *they* referred to, and so on up the parent chain until a layer is
+empty. The queries are bound to these candidates with `VALUES` (in batches of
+500), so the cost follows the size of the change, not of the graph.
+
+None of this holds back the data: if recording fails, the files are still
+updated; a sweep batch that fails is retried twice and then skipped, and the
+rest goes on. Either way the job's result says the sweep was incomplete, the
+job log lists the candidates left out, and the full sweep below collects them.
+
+The scoped sweep needs no quiet endpoint, unlike the full sweep: it runs after
+the job's own updates, and it only ever looks at names and concepts this job
+unlinked. A concurrent writer could still briefly remove the last link to one
+of them, but nothing else in the target graph links to Plazi names today (the
+Catalogue of Life data links nowhere into Plazi; the links go the other way),
+and should that change, a lost name is restored by the next treatment that
+mentions it, since gg2rdf writes every name in full into each file.
+
+**The full sweep** collects everything else that has lost its last referrer,
+e.g. leftovers from before the scoped sweep existed (plazi/turtle-hook#14):
 
 ```sh
 docker exec turtle-hook deno run --allow-net --allow-env src/sweep.ts
@@ -179,8 +204,8 @@ Three things about it are deliberate:
   taxon name that an external checklist points at is kept, and that protection
   propagates up the parent chain.
 
-Each pass scans the target graph, so run it rarely and off-peak rather than on
-every push — leftovers are inert until then. Run it against a quiet endpoint: a
+Each pass of the full sweep scans the target graph, so run it rarely and
+off-peak — leftovers are inert until then. Run it against a quiet endpoint: a
 treatment being inserted concurrently is not yet a referrer of the taxon names
 it mentions, so a sweep running at the same time can delete names that insert is
 about to link to.
@@ -317,7 +342,7 @@ against Plazi IRIs the date.
 ## Development
 
 ```sh
-deno test --allow-read --allow-net --allow-env src/
+deno test --allow-read --allow-write --allow-net --allow-env src/
 ```
 
 The tests run the generated updates against an in-process SPARQL engine, using
