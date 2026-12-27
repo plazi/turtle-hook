@@ -210,6 +210,24 @@ treatment being inserted concurrently is not yet a referrer of the taxon names
 it mentions, so a sweep running at the same time can delete names that insert is
 about to link to.
 
+## Retrying failed files
+
+A job only handles the files its commit range touched. A file whose update
+fails, e.g. because the endpoint was briefly unavailable, would stay stale until
+some later commit touches it again, which for most treatments is never. So the
+worker keeps the failed files in `/workdir/retry.json` (on the work dir volume)
+and adds them to every following job until they succeed:
+
+- What is retried is the file, not the failed action: a file still in the
+  working copy is reloaded (`modified`), one that is gone is removed.
+- A file the job touches itself keeps the job's own action.
+- After 10 jobs a file is given up, with a log line. A file that fails this
+  often is usually invalid, and it comes back with the commit that fixes it.
+
+To retry files from before this existed, or by hand, add them to
+`retry.json` with a count of 0, e.g. `{"data/5C/0B/C2/5C0B….ttl": 0}`; the next
+job picks them up.
+
 ## Catalogue of Life
 
 The Catalogue of Life is loaded once and then kept current by patches, because a
