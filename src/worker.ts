@@ -1,13 +1,23 @@
 import { GHActWorker, type Job } from "./deps.ts";
-import { sparqlConfig, sparqlQueryUri } from "../config/config.ts";
+import { ghActConfig, sparqlConfig, sparqlQueryUri } from "../config/config.ts";
 import {
-  type Action,
   sharedReferencesQuery,
   statementsFor,
   sweepCandidates,
 } from "./sparql.ts";
 import { postQuery, postUpdate } from "./endpoint.ts";
 import { turtleFileUri } from "./serve_turtle.ts";
+import {
+  loadRetries,
+  MAX_ATTEMPTS,
+  mergeRetries,
+  nextRetries,
+  saveRetries,
+} from "./retry.ts";
+
+/** Files that failed in earlier jobs, see retry.ts. In the work dir, which is
+ * a volume, so that the list survives a restart or a new image. */
+const RETRY_FILE = `${ghActConfig.workDir}/retry.json`;
 
 // temporary, see serve_turtle.ts (https://github.com/ad-freiburg/qlever/issues/2794)
 const fileUri = (fileName: string) =>
@@ -60,11 +70,35 @@ const _worker = new GHActWorker(
     log(`> got modified ${modified}`);
     log(`- target is ${sparqlConfig.mode} on ${sparqlConfig.uploadUri}`);
 
-    const changes: { fileName: string; action: Action }[] = [
-      ...added.map((f) => ({ fileName: f, action: "added" as const })),
-      ...removed.map((f) => ({ fileName: f, action: "removed" as const })),
-      ...modified.map((f) => ({ fileName: f, action: "modified" as const })),
-    ];
+    const retryState = loadRetries(RETRY_FILE);
+    const { changes, retried } = mergeRetries(
+      [
+        ...added.map((f) => ({ fileName: f, action: "added" as const })),
+        ...removed.map((f) => ({ fileName: f, action: "removed" as const })),
+        ...modified.map((f) => ({ fileName: f, action: "modified" as const })),
+      ],
+      retryState,
+      (f) => {
+        try {
+          return Deno.statSync(`${_worker.gitRepository!.directory}/${f}`)
+            .isFile;
+        } catch {
+          return false;
+        }
+      },
+    );
+    if (retried.length > 0) {
+      log(
+        `> retrying files that failed before:\n ${
+          retried.map((c) => `${c.action} ${c.fileName}`).join("\n ")
+        }`,
+      );
+      // a retried removal or modification needs its references recorded too
+      for (const c of retried) {
+        if (c.action === "removed") removed.push(c.fileName);
+        else modified.push(c.fileName);
+      }
+    }
 
     log(`- file count: ${changes.length}`);
 
@@ -145,6 +179,27 @@ const _worker = new GHActWorker(
           `sweep incomplete: ${failed.length} candidates not examined`,
         ].filter(Boolean).join("; ");
       }
+    }
+
+    const { state: nextState, givenUp } = nextRetries(
+      retryState,
+      changes.map((c) => c.fileName),
+      failingFiles,
+    );
+    saveRetries(RETRY_FILE, nextState);
+    if (Object.keys(nextState).length > 0) {
+      log(
+        `- ${
+          Object.keys(nextState).length
+        } files will be retried with the next job`,
+      );
+    }
+    if (givenUp.length > 0) {
+      log(
+        `- giving up after ${MAX_ATTEMPTS} jobs, until a commit touches them:\n ${
+          givenUp.join("\n ")
+        }`,
+      );
     }
 
     log("< done");
